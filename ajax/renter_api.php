@@ -437,9 +437,119 @@ try {
             $stAl=$pdo->prepare("SELECT id,room_id FROM tenants_room_allocations WHERE renter_id=? AND subscriber_id=? AND is_active=1 FOR UPDATE");$stAl->execute([$renterId,$subscriberId]);
             foreach($stAl->fetchAll(PDO::FETCH_ASSOC) as $a){$pdo->prepare("UPDATE tenants_room_allocations SET is_active=0,active_room_lock=NULL,move_out_date=?,close_reason=? WHERE id=? AND subscriber_id=?")->execute([$moveOutDate,'Renter '.$targetStatus,(int)$a['id'],$subscriberId]);$pdo->prepare("UPDATE tenants_rent_agreements SET is_active=0,end_date=? WHERE allocation_id=? AND subscriber_id=?")->execute([$moveOutDate,(int)$a['id'],$subscriberId]);$pdo->prepare("UPDATE tenants_rooms SET status='vacant' WHERE id=? AND subscriber_id=?")->execute([(int)$a['room_id'],$subscriberId]);}
             $pdo->prepare("UPDATE tenants_renters SET status=? WHERE id=? AND subscriber_id=?")->execute([$targetStatus,$renterId,$subscriberId]);
+            $pdo->prepare("DELETE FROM tenants_renter_users WHERE renter_id=? AND subscriber_id=?")->execute([$renterId,$subscriberId]);
             tm_audit_log($pdo,$subscriberId,'renter_'.$targetStatus,'renter',$renterId,['date'=>$moveOutDate,'amount'=>0,'previous_values'=>['status'=>'active'],'updated_values'=>['status'=>$targetStatus,'move_out_date'=>$moveOutDate,'outstanding_dues'=>$dues,'advance_balance'=>$advance,'security_deposit'=>$deposit,'final_payable'=>max(0,$dues-$advance-$deposit),'potential_refund'=>max(0,$advance+$deposit-$dues)],'notes'=>'Move-out preserves all invoices, payments and receipts. Credits require separate reconciliation.']);$pdo->commit();
             tm_json(['ok'=>true,'financial_summary'=>['outstanding_dues'=>$dues,'advance_balance'=>$advance,'security_deposit'=>$deposit,'final_payable'=>max(0,$dues-$advance-$deposit),'potential_refund'=>max(0,$advance+$deposit-$dues)]]);
         }catch(Throwable $e){if($pdo->inTransaction())$pdo->rollBack();throw $e;}
+    }
+
+    if ($action === 'unassigned_renters') {
+        $q = trim((string)($_GET['search'] ?? ''));
+        $sql = "
+            SELECT r.id, r.full_name, r.mobile_number, r.email, r.renter_code, r.status, r.registration_date
+            FROM tenants_renters r
+            WHERE r.subscriber_id = ?
+              AND r.status = 'active'
+              AND NOT EXISTS (
+                SELECT 1 FROM tenants_room_allocations al
+                WHERE al.renter_id = r.id AND al.subscriber_id = r.subscriber_id AND al.is_active = 1
+              )
+        ";
+        $params = [$subscriberId];
+        if ($q !== '') {
+            $sql .= " AND (r.full_name LIKE ? OR r.mobile_number LIKE ? OR r.email LIKE ? OR r.renter_code LIKE ?)";
+            $like = "%{$q}%";
+            $params[] = $like; $params[] = $like; $params[] = $like; $params[] = $like;
+        }
+        $sql .= " ORDER BY r.full_name ASC, r.id DESC LIMIT 25";
+        $st = $pdo->prepare($sql);
+        $st->execute($params);
+        tm_json(['ok' => true, 'renters' => $st->fetchAll(PDO::FETCH_ASSOC) ?: []]);
+    }
+
+    if ($action === 'allocate_room' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+        $renterId = (int)($_POST['renter_id'] ?? 0);
+        $roomId   = (int)($_POST['room_id'] ?? 0);
+        if ($renterId <= 0 || $roomId <= 0) tm_json(['ok' => false, 'error' => 'Renter and Room are required.'], 400);
+        $stChk = $pdo->prepare("SELECT rm.*, COALESCE(al.id,0) AS active_allocation_id FROM tenants_rooms rm LEFT JOIN tenants_room_allocations al ON al.room_id = rm.id AND al.is_active = 1 AND al.subscriber_id = ? WHERE rm.id = ? AND rm.subscriber_id = ? AND rm.is_archived = 0");
+        $stChk->execute([$subscriberId, $roomId, $subscriberId]);
+        $room = $stChk->fetch(PDO::FETCH_ASSOC);
+        if (!$room) tm_json(['ok' => false, 'error' => 'Selected room does not exist.'], 404);
+        if ((int)$room['active_allocation_id'] > 0) tm_json(['ok' => false, 'error' => 'This room is already allotted to a renter.'], 409);
+        if ((string)$room['status'] !== 'vacant') tm_json(['ok' => false, 'error' => 'This room is not vacant (status: ' . str_replace('_', ' ', (string)$room['status']) . ').'], 409);
+        tm_require_transaction_pin($pdo, $subscriberId, (string)($_POST['transaction_pin'] ?? ''), (string)($_POST['transaction_username'] ?? ''));
+        $allocInfo = tm_assign_room_to_renter($pdo, $subscriberId, [
+            'renter_id'    => $renterId,
+            'room_id'      => $roomId,
+            'move_in_date' => (trim((string)($_POST['move_in_date'] ?? '')) !== '') ? trim((string)$_POST['move_in_date']) : date('Y-m-d'),
+            'monthly_rent' => ($_POST['monthly_rent'] ?? '') !== '' ? $_POST['monthly_rent'] : null,
+            'security_deposit' => (float)($_POST['security_deposit'] ?? 0),
+            'rent_due_day' => $_POST['rent_due_day'] ?? 5,
+            'billing_cycle' => $_POST['billing_cycle'] ?? 'monthly',
+            'electricity_billing_method' => $_POST['electricity_billing_method'] ?? 'unit_based',
+            'settlement_until_date' => $_POST['settlement_until_date'] ?? '',
+        ]);
+        tm_json(['ok' => true, 'allocation' => $allocInfo]);
+    }
+
+    if ($action === 'get_renter_user') {
+        $renterId = (int)($_GET['renter_id'] ?? 0);
+        if ($renterId <= 0) tm_json(['ok' => false, 'error' => 'Renter is required.'], 400);
+        $st = $pdo->prepare("SELECT id, renter_id, username, display_name, is_enabled, created_at FROM tenants_renter_users WHERE renter_id = ? AND subscriber_id = ? LIMIT 1");
+        $st->execute([$renterId, $subscriberId]);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        tm_json(['ok' => true, 'user' => $row ?: null]);
+    }
+
+    if ($action === 'save_renter_user' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+        $renterId = (int)($_POST['renter_id'] ?? 0);
+        $username = strtolower(trim((string)($_POST['username'] ?? '')));
+        $display  = trim((string)($_POST['display_name'] ?? ''));
+        $pin      = (string)($_POST['pin'] ?? '');
+        $enabled  = ($_POST['is_enabled'] ?? '1') === '0' ? 0 : 1;
+        if ($renterId <= 0) tm_json(['ok' => false, 'error' => 'Renter is required.'], 400);
+        if (!preg_match('/^[a-z0-9_.-]{3,80}$/', $username)) tm_json(['ok' => false, 'error' => 'Username must be 3-80 characters: lowercase letters, numbers, dots, dashes or underscores.'], 400);
+        $chk = $pdo->prepare("SELECT full_name FROM tenants_renters WHERE id = ? AND subscriber_id = ?");
+        $chk->execute([$renterId, $subscriberId]);
+        $renter = $chk->fetch(PDO::FETCH_ASSOC);
+        if (!$renter) tm_json(['ok' => false, 'error' => 'Renter not found.'], 404);
+        if ($display === '') $display = (string)$renter['full_name'];
+
+        $st = $pdo->prepare("SELECT id FROM tenants_renter_users WHERE renter_id = ? AND subscriber_id = ? LIMIT 1");
+        $st->execute([$renterId, $subscriberId]);
+        $existingId = (int)($st->fetchColumn() ?: 0);
+
+        $dup = $pdo->prepare("SELECT id FROM tenants_renter_users WHERE subscriber_id = ? AND username = ? AND renter_id <> ? LIMIT 1");
+        $dup->execute([$subscriberId, $username, $renterId]);
+        if ($dup->fetchColumn()) tm_json(['ok' => false, 'error' => 'That username is already taken. Please choose another.'], 409);
+
+        if ($existingId > 0) {
+            if ($pin !== '' && !preg_match('/^\d{4}$/', $pin)) tm_json(['ok' => false, 'error' => 'PIN must be exactly 4 digits.'], 400);
+            if ($pin !== '') {
+                $pdo->prepare("UPDATE tenants_renter_users SET username = ?, display_name = ?, pin_hash = ?, is_enabled = ? WHERE id = ? AND subscriber_id = ?")
+                    ->execute([$username, $display, password_hash($pin, PASSWORD_DEFAULT), $enabled, $existingId, $subscriberId]);
+            } else {
+                $pdo->prepare("UPDATE tenants_renter_users SET username = ?, display_name = ?, is_enabled = ? WHERE id = ? AND subscriber_id = ?")
+                    ->execute([$username, $display, $enabled, $existingId, $subscriberId]);
+            }
+        } else {
+            if (!preg_match('/^\d{4}$/', $pin)) tm_json(['ok' => false, 'error' => 'PIN must be exactly 4 digits.'], 400);
+            $pdo->prepare("INSERT INTO tenants_renter_users (subscriber_id, renter_id, username, display_name, pin_hash, is_enabled, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)")
+                ->execute([$subscriberId, $renterId, $username, $display, password_hash($pin, PASSWORD_DEFAULT), $enabled, tm_current_user_id()]);
+        }
+        tm_audit_log($pdo, $subscriberId, $existingId > 0 ? 'update_renter_user' : 'create_renter_user', 'renter', $renterId, ['username' => $username, 'enabled' => $enabled]);
+        tm_json(['ok' => true, 'username' => $username, 'display_name' => $display, 'is_enabled' => $enabled, 'renter_id' => $renterId]);
+    }
+
+    if ($action === 'delete_renter_user' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+        $renterId = (int)($_POST['renter_id'] ?? 0);
+        if ($renterId <= 0) tm_json(['ok' => false, 'error' => 'Renter is required.'], 400);
+        $st = $pdo->prepare("SELECT username FROM tenants_renter_users WHERE renter_id = ? AND subscriber_id = ? LIMIT 1");
+        $st->execute([$renterId, $subscriberId]);
+        $uname = (string)($st->fetchColumn() ?: '');
+        $pdo->prepare("DELETE FROM tenants_renter_users WHERE renter_id = ? AND subscriber_id = ?")->execute([$renterId, $subscriberId]);
+        if ($uname !== '') tm_audit_log($pdo, $subscriberId, 'delete_renter_user', 'renter', $renterId, ['username' => $uname]);
+        tm_json(['ok' => true]);
     }
 
     tm_json(['ok' => false, 'error' => 'Unsupported renter action.'], 400);

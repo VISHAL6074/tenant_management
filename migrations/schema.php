@@ -125,6 +125,20 @@ if (!defined('TM_SCHEMA_LOADED')) {
                 INDEX idx_tm_tx_audit_actor (subscriber_id,actor_username), UNIQUE KEY uq_tm_tx_audit_uuid (transaction_uuid)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 
+            // Renter portal credentials (username + PIN) — one per renter.
+            $pdo->exec("CREATE TABLE IF NOT EXISTS tenants_renter_users (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY, subscriber_id INT NOT NULL, renter_id INT NOT NULL,
+                username VARCHAR(80) NOT NULL, display_name VARCHAR(160) NOT NULL DEFAULT '',
+                pin_hash VARCHAR(255) NOT NULL, is_enabled TINYINT(1) NOT NULL DEFAULT 1,
+                created_by VARCHAR(64) DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY uq_tm_renter_user_renter (subscriber_id, renter_id),
+                UNIQUE KEY uq_tm_renter_user_uname (subscriber_id, username),
+                INDEX idx_tm_renter_user_enabled (subscriber_id,is_enabled),
+                CONSTRAINT fk_tm_renter_user_sub FOREIGN KEY (subscriber_id) REFERENCES organizations(id) ON DELETE CASCADE,
+                CONSTRAINT fk_tm_renter_user_renter FOREIGN KEY (renter_id) REFERENCES tenants_renters(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
             // Best-effort database-level protection for the structured audit register.
             try { $pdo->exec("CREATE TRIGGER trg_tm_tx_audit_no_update BEFORE UPDATE ON tenants_transaction_audit FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Transaction audit records are immutable'"); } catch (Throwable $ignored) {}
             try { $pdo->exec("CREATE TRIGGER trg_tm_tx_audit_no_delete BEFORE DELETE ON tenants_transaction_audit FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Transaction audit records are immutable'"); } catch (Throwable $ignored) {}
